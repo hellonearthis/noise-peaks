@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Noise Peaks</title>
+<style>
+  :root { --page-background: #000; --page-text: #8fd9c8; box-sizing: border-box;
+    padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  html, body { margin: 0; background: var(--page-background); color: var(--page-text);
+    font-family: system-ui, sans-serif; }
+  #hint { font-size: 13px; padding: 8px 12px 0; opacity: .7; }
+  #valueReadout { font-size: 14px; padding: 4px 12px 8px; font-variant-numeric: tabular-nums; }
+  canvas { display: block; max-width: 100%; }
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.4/p5.min.js"></script>
+</head>
+<body>
+<div id="hint">Click: new seed &nbsp;|&nbsp; Up/Down: threshold &nbsp;|&nbsp; Left/Right: noise scale &nbsp;|&nbsp; [ ]: connection distance &nbsp;|&nbsp; , . : trail length</div>
+<div id="valueReadout"></div>
+<script>
+// ============================================================================
+// CONFIGURATION & IMMUTABLE DEFAULTS
+// ============================================================================
+
+const CONFIG = Object.freeze({
+  gridSpacingInPixels: 12,
+  noiseTimeOffsetPerFrame: 0.004,
+  lineWidthInPixels: 2,
+  circleDiameterRatioToLineWidth: 1.25,
+  depthScaleInPixels: 500,
+  maxCanvasWidth: 900,
+  maxCanvasHeight: 700,
+  canvasHeightMargin: 70,
+  seedRange: 100000
+});
+
+const INITIAL_SETTINGS = Object.freeze({
+  noiseValueThresholdForPeaks: 0.4,
+  noiseScaleAcrossGrid: 0.05,
+  maximumConnectionDistanceIn3D: 80,
+  persistenceLifetimeInFrames: 50
+});
+
+const INITIAL_STATE = Object.freeze({
+  settings: INITIAL_SETTINGS,
+  noiseTimeOffset: 0,
+  snapshots: Object.freeze([])
+});
+
+const KEY_ADJUSTMENTS = Object.freeze({
+  ArrowUp:    Object.freeze({ field: 'noiseValueThresholdForPeaks',   delta:  0.02, min: 0.3,  max: 0.95 }),
+  ArrowDown:  Object.freeze({ field: 'noiseValueThresholdForPeaks',   delta: -0.02, min: 0.3,  max: 0.95 }),
+  ArrowRight: Object.freeze({ field: 'noiseScaleAcrossGrid',          delta:  0.01, min: 0.01, max: 1 }),
+  ArrowLeft:  Object.freeze({ field: 'noiseScaleAcrossGrid',          delta: -0.01, min: 0.01, max: 1 }),
+  ']':        Object.freeze({ field: 'maximumConnectionDistanceIn3D', delta:  10,   min: 20,   max: 400 }),
+  '[':        Object.freeze({ field: 'maximumConnectionDistanceIn3D', delta: -10,   min: 20,   max: 400 }),
+  '.':        Object.freeze({ field: 'persistenceLifetimeInFrames',   delta:  5,    min: 1,    max: 200 }),
+  ',':        Object.freeze({ field: 'persistenceLifetimeInFrames',   delta: -5,    min: 1,    max: 200 })
+});
+
+const NEIGHBOR_OFFSETS = Object.freeze([
+  [-1, -1], [0, -1], [1, -1],
+  [-1,  0],          [1,  0],
+  [-1,  1], [0,  1], [1,  1]
+]);
+
+// ============================================================================
+// PURE FUNCTIONAL CORE
+// ============================================================================
+
+const clamp = (value, minValue, maxValue) =>
+  Math.min(maxValue, Math.max(minValue, value));
+
+const mapClamped = (value, inMin, inMax, outMin, outMax) => {
+  const ratio = clamp((value - inMin) / (inMax - inMin), 0, 1);
+  return outMin + ratio * (outMax - outMin);
+};
+
+const distance3D = (firstPeak, secondPeak) =>
+  Math.hypot(
+    firstPeak.horizontalPosition - secondPeak.horizontalPosition,
+    firstPeak.verticalPosition - secondPeak.verticalPosition,
+    firstPeak.simulatedDepthInPixels - secondPeak.simulatedDepthInPixels
+  );
+
+/**
+ * Sample the noise field once per grid cell into an immutable 2D array.
+ * Peak detection compares each cell with its 8 neighbours, so the full grid
+ * is materialized before filtering.
+ */
+const sampleNoiseGrid = (columnCount, rowCount, noiseScale, timeOffset, sampleNoise) =>
+  Array.from({ length: columnCount }, (_, columnIndex) =>
+    Array.from({ length: rowCount }, (_, rowIndex) =>
+      sampleNoise(columnIndex * noiseScale, rowIndex * noiseScale, timeOffset)
+    )
+  );
+
+const isLocalMaximum = (grid, columnIndex, rowIndex, centerValue) =>
+  NEIGHBOR_OFFSETS.every(
+    ([columnOffset, rowOffset]) =>
+      grid[columnIndex + columnOffset][rowIndex + rowOffset] <= centerValue
+  );
+
+/**
+ * Detect local noise maxima above the threshold and sort them from farthest
+ * to nearest so nearer circles overlap farther ones when drawn.
+ */
+const detectSortedPeaks = (grid, settings, config) => {
+  const columnCount = grid.length;
+  const rowCount = columnCount > 0 ? grid[0].length : 0;
+  const threshold = settings.noiseValueThresholdForPeaks;
+
+  if (columnCount < 3 || rowCount < 3) {
+    return [];
+  }
+
+  const peaks = [];
+  for (let columnIndex = 1; columnIndex < columnCount - 1; columnIndex++) {
+    for (let rowIndex = 1; rowIndex < rowCount - 1; rowIndex++) {
+      const centerValue = grid[columnIndex][rowIndex];
+      if (centerValue < threshold) continue;
+      if (!isLocalMaximum(grid, columnIndex, rowIndex, centerValue)) continue;
+
+      // Treat peak height as simulated depth toward the viewer for 3D distance.
+      const heightAboveThreshold = centerValue - threshold;
+      peaks.push({
+        horizontalPosition: columnIndex * config.gridSpacingInPixels,
+        verticalPosition: rowIndex * config.gridSpacingInPixels,
+        heightAboveThreshold,
+        simulatedDepthInPixels: heightAboveThreshold * config.depthScaleInPixels
+      });
+    }
+  }
+
+  return peaks.toSorted(
+    (firstPeak, secondPeak) =>
+      firstPeak.simulatedDepthInPixels - secondPeak.simulatedDepthInPixels
+  );
+};
+
+/**
+ * Connect pairs of peaks whose 3D distance (x, y, and simulated depth) is
+ * within the configured maximum.
+ */
+const findConnectionLinesBetweenClosePeaks = (peaks, maxDistanceIn3D) =>
+  peaks.flatMap((firstPeak, firstIndex) =>
+    peaks.slice(firstIndex + 1).flatMap((secondPeak) => {
+      const distance = distance3D(firstPeak, secondPeak);
+      if (distance > maxDistanceIn3D) return [];
+
+      return [{
+        startHorizontalPosition: firstPeak.horizontalPosition,
+        startVerticalPosition: firstPeak.verticalPosition,
+        endHorizontalPosition: secondPeak.horizontalPosition,
+        endVerticalPosition: secondPeak.verticalPosition,
+        closenessFromZeroToOne: 1 - distance / maxDistanceIn3D
+      }];
+    })
+  );
+
+const buildFrameSnapshot = (canvasWidth, canvasHeight, state, config, sampleNoise) => {
+  const columnCount = Math.ceil(canvasWidth / config.gridSpacingInPixels);
+  const rowCount = Math.ceil(canvasHeight / config.gridSpacingInPixels);
+  const noiseGrid = sampleNoiseGrid(
+    columnCount,
+    rowCount,
+    state.settings.noiseScaleAcrossGrid,
+    state.noiseTimeOffset,
+    sampleNoise
+  );
+  const peaks = detectSortedPeaks(noiseGrid, state.settings, config);
+  const connectionLines = findConnectionLinesBetweenClosePeaks(
+    peaks,
+    state.settings.maximumConnectionDistanceIn3D
+  );
+
+  return { peaks, connectionLines };
+};
+
+/**
+ * Square the freshness ratio so brightness drops quickly at first instead of
+ * fading linearly into a muddy trail.
+ */
+const computeSnapshotAlphaMultiplier = (snapshotIndex, snapshotCount, lifetimeInFrames) => {
+  const framesOld = snapshotCount - 1 - snapshotIndex;
+  const freshness = 1 - framesOld / lifetimeInFrames;
+  return freshness * freshness;
+};
+
+const formatValueReadout = (settings) =>
+  `threshold: ${settings.noiseValueThresholdForPeaks.toFixed(2)}` +
+  `   |   noise scale: ${settings.noiseScaleAcrossGrid.toFixed(2)}` +
+  `   |   connection distance: ${settings.maximumConnectionDistanceIn3D}` +
+  `   |   trail length: ${settings.persistenceLifetimeInFrames} frames`;
+
+// ============================================================================
+// PURE STATE TRANSITIONS
+// ============================================================================
+
+const advanceFrameState = (state, snapshot, config) => {
+  const maxSnapshots = state.settings.persistenceLifetimeInFrames;
+  return {
+    ...state,
+    noiseTimeOffset: state.noiseTimeOffset + config.noiseTimeOffsetPerFrame,
+    snapshots: [...state.snapshots, snapshot].slice(-maxSnapshots)
+  };
+};
+
+const resetSnapshotsState = (state) => ({
+  ...state,
+  snapshots: Object.freeze([])
+});
+
+const applyKeyAdjustment = (settings, key) => {
+  const adjustment = KEY_ADJUSTMENTS[key];
+  if (!adjustment) return settings;
+
+  const updatedValue = clamp(
+    settings[adjustment.field] + adjustment.delta,
+    adjustment.min,
+    adjustment.max
+  );
+
+  return {
+    ...settings,
+    [adjustment.field]: updatedValue
+  };
+};
+
+const updateSettingsState = (state, key) => {
+  const nextSettings = applyKeyAdjustment(state.settings, key);
+  if (nextSettings === state.settings) return state;
+
+  return {
+    ...state,
+    settings: nextSettings,
+    snapshots: state.snapshots.slice(-nextSettings.persistenceLifetimeInFrames)
+  };
+};
+
+// ============================================================================
+// IMPERATIVE SHELL (p5.js & DOM I/O)
+// ============================================================================
+
+const renderSnapshot = (p, snapshot, alphaMultiplier, config) => {
+  // Draw lines first so peak circles sit cleanly over line endpoints.
+  p.strokeWeight(config.lineWidthInPixels);
+  for (const connectionLine of snapshot.connectionLines) {
+    p.stroke(30, 220, 190, connectionLine.closenessFromZeroToOne * 200 * alphaMultiplier);
+    p.line(
+      connectionLine.startHorizontalPosition,
+      connectionLine.startVerticalPosition,
+      connectionLine.endHorizontalPosition,
+      connectionLine.endVerticalPosition
+    );
+  }
+
+  p.noStroke();
+  const circleDiameter = config.lineWidthInPixels * config.circleDiameterRatioToLineWidth;
+  for (const peak of snapshot.peaks) {
+    const circleBrightness = mapClamped(peak.heightAboveThreshold, 0, 0.2, 120, 255);
+    p.fill(20, circleBrightness, circleBrightness * 0.8, 230 * alphaMultiplier);
+    p.circle(peak.horizontalPosition, peak.verticalPosition, circleDiameter);
+  }
+};
+
+const renderValueReadout = (settings) => {
+  const readoutElement = document.getElementById('valueReadout');
+  if (readoutElement) {
+    readoutElement.textContent = formatValueReadout(settings);
+  }
+};
+
+const mountSketch = (p) => {
+  const runtime = { state: INITIAL_STATE };
+
+  p.setup = () => {
+    p.createCanvas(
+      Math.min(p.windowWidth, CONFIG.maxCanvasWidth),
+      Math.min(p.windowHeight - CONFIG.canvasHeightMargin, CONFIG.maxCanvasHeight)
+    );
+    p.noStroke();
+    renderValueReadout(runtime.state.settings);
+  };
+
+  p.draw = () => {
+    p.background(0);
+
+    const snapshot = buildFrameSnapshot(
+      p.width,
+      p.height,
+      runtime.state,
+      CONFIG,
+      (x, y, z) => p.noise(x, y, z)
+    );
+    runtime.state = advanceFrameState(runtime.state, snapshot, CONFIG);
+
+    const snapshots = runtime.state.snapshots;
+    const lifetime = runtime.state.settings.persistenceLifetimeInFrames;
+    snapshots.forEach((entry, index) => {
+      const alphaMultiplier = computeSnapshotAlphaMultiplier(index, snapshots.length, lifetime);
+      renderSnapshot(p, entry, alphaMultiplier, CONFIG);
+    });
+  };
+
+  p.mousePressed = () => {
+    p.noiseSeed(Math.floor(p.random(CONFIG.seedRange)));
+    runtime.state = resetSnapshotsState(runtime.state);
+  };
+
+  p.keyPressed = () => {
+    const nextState = updateSettingsState(runtime.state, p.key);
+    if (nextState !== runtime.state) {
+      runtime.state = nextState;
+      renderValueReadout(runtime.state.settings);
+    }
+  };
+};
+
+new p5(mountSketch);
+</script>
+</body>
+</html>
